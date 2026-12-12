@@ -780,6 +780,101 @@ fn backward_matmul(ctx: &Arc<MetalContext>, entry: &TapeEntry, out_grad: &crate:
     let m = a_shape[rank_a - 2];
     let k = a_shape[rank_a - 1];
     let n = b_shape[rank_b - 1];
+    let batch_a: usize = a_shape[..rank_a - 2].iter().product();
+    let batch_b: usize = b_shape[..rank_b - 2].iter().product();
+
+    // Rank-3+ forward (and the batch-broadcast case) needs a batched backward. The
+    // forward expands a batch-1 operand to the full batch, so the gradient for that
+    // operand is the sum over the batch axis (PyTorch's broadcast reduction).
+    if batch_a > 1 || batch_b > 1 {
+        let batch = batch_a.max(batch_b);
+        assert!(
+            batch_a == 1 || batch_b == 1 || batch_a == batch_b,
+            "backward_matmul: incompatible batch dims {:?} vs {:?}",
+            a_shape,
+            b_shape
+        );
+
+        // The batched kernels read every operand with a [batch, rows, cols] stride, so a
+        // batch-1 operand (2-D, or [1, ...]) must be materialised to the full batch.
+        let a_full = if batch_a == 1 {
+            let expanded = ctx.alloc_buffer(batch * m * k * 4);
+            for i in 0..batch {
+                compute::gpu_buffer_copy(
+                    ctx,
+                    &entry.input_buffers[0],
+                    &expanded,
+                    0,
+                    (i * m * k) as u32,
+                    (m * k) as u32,
+                );
+            }
+            expanded
+        } else {
+            entry.input_buffers[0].clone()
+        };
+        let b_full = if batch_b == 1 {
+            let expanded = ctx.alloc_buffer(batch * k * n * 4);
+            for i in 0..batch {
+                compute::gpu_buffer_copy(
+                    ctx,
+                    &entry.input_buffers[1],
+                    &expanded,
+                    0,
+                    (i * k * n) as u32,
+                    (k * n) as u32,
+                );
+            }
+            expanded
+        } else {
+            entry.input_buffers[1].clone()
+        };
+
+        // dA[b] = dC[b] @ B[b]^T : [B,M,N] @ [B,N,K] = [B,M,K]
+        let da_total = ctx.alloc_buffer(batch * m * k * 4);
+        compute::gpu_batched_matmul_trans_b(
+            ctx,
+            out_grad,
+            &b_full,
+            &da_total,
+            compute::BatchedDims {
+                batch: batch as u32,
+                m: m as u32,
+                n: k as u32,
+                k: n as u32,
+            },
+        );
+
+        // dB[b] = A[b]^T @ dC[b] : [B,K,M] @ [B,M,N] = [B,K,N]
+        let db_total = ctx.alloc_buffer(batch * k * n * 4);
+        compute::gpu_batched_matmul_trans_a(
+            ctx,
+            &a_full,
+            out_grad,
+            &db_total,
+            compute::BatchedDims {
+                batch: batch as u32,
+                m: m as u32,
+                n: n as u32,
+                k: k as u32,
+            },
+        );
+
+        // Reduce over the batch axis for a broadcast operand, keep it for a batched one.
+        let da = if batch_a == 1 {
+            sum_over_batch(ctx, &da_total, batch, m * k)
+        } else {
+            da_total
+        };
+        let db = if batch_b == 1 {
+            sum_over_batch(ctx, &db_total, batch, k * n)
+        } else {
+            db_total
+        };
+        accumulate_grad(ctx, entry.inputs[0], da, m * k * batch_a);
+        accumulate_grad(ctx, entry.inputs[1], db, k * n * batch_b);
+        return;
+    }
 
     // FP32 backward: the standard matmul kernels already cast float→half internally
     // in shared memory tile loading. Separate FP16 pre-cast is redundant — it casts
@@ -810,6 +905,24 @@ fn backward_matmul(ctx: &Arc<MetalContext>, entry: &TapeEntry, out_grad: &crate:
         n as u32,
     );
     accumulate_grad(ctx, entry.inputs[1], db_buf, k * n);
+}
+
+/// Sum a `[batch, rows]` buffer over its batch axis → `[rows]` (broadcast reduction).
+fn sum_over_batch(
+    ctx: &Arc<MetalContext>,
+    src: &crate::gpu::Buf,
+    batch: usize,
+    rows: usize,
+) -> crate::gpu::Buf {
+    let acc = ctx.alloc_buffer(rows * 4);
+    compute::gpu_fill(ctx, &acc, rows as u32, 0.0);
+    for i in 0..batch {
+        let tmp = ctx.alloc_buffer(rows * 4);
+        compute::gpu_buffer_copy(ctx, src, &tmp, (i * rows) as u32, 0, rows as u32);
+        compute::gpu_add_inplace(ctx, &acc, &tmp, rows as u32);
+        MetalContext::recycle_buffer(tmp);
+    }
+    acc
 }
 
 /// Backward for C = A @ B where B is detached (frozen base weight).

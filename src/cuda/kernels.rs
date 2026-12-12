@@ -2417,20 +2417,22 @@ extern "C" __global__ void rms_norm_gated(
 // ===== Quantized int4 matmul (on-the-fly dequant; Qwythos-9B serving) =====
 //
 // Mirrors metal shaders::MATMUL_QINT4_TRANS_B / _DECODE. q_weight is [N, K/8] U32 (8 int4 nibbles
-// per word, little-endian nibble order); q_scales/q_biases are [N, K/group_size] BF16 stored as
-// 16-bit. CUDA has no BF16-as-ushort load like Metal, so the scales/biases buffer is a CudaSlice<f32>
-// (4-byte elements) and we READ the low 16 bits of each f32 word as the bf16 bit pattern. The
-// caller uploads them as bf16-packed-into-f32 (see QuantizedWeights::upload — scales/biases are
-// created via buffer_from_slice of bf16-bits-reinterpreted-as-f32), so element i of the f32 buffer
-// holds the 16-bit bf16 value in its low half. Widen bf16→f32 by shifting the raw 16 bits left 16.
+// per word, little-endian nibble order); q_scales/q_biases are [N, K/group_size] BF16, uploaded as
+// raw 2-byte bf16 bytes (QuantizedTensor::from_bytes → alloc_buffer(len) + buf_write_bytes), so one
+// f32-typed CudaSlice word holds TWO bf16 values. Read them back at 2-byte stride by reinterpreting
+// the buffer as `const unsigned short*`; indexing it as f32 is off by 2x from group 1 onward.
 
 // Dequantize B[n,k] from packed int4 + group scales/biases. __device__ so both kernels share it.
 __device__ __forceinline__ float dequant_q4(
     const unsigned int* q_weight,
-    const float* q_scales_f32,   // [N, K/group_size]: bf16 bits packed in the low 16 bits of each f32 word
+    const float* q_scales_f32, // raw 2-byte bf16 packed into an f32 buffer
     const float* q_biases_f32,
     unsigned int n, unsigned int k, unsigned int K, unsigned int group_size
 ) {
+    // 2-byte bf16 stride (NOT the f32 word stride).
+    const unsigned short* q_scales = (const unsigned short*)q_scales_f32;
+    const unsigned short* q_biases = (const unsigned short*)q_biases_f32;
+
     unsigned int in_packed = K / 8;
     unsigned int n_groups = K / group_size;
     unsigned int pack_idx = k / 8;
@@ -2443,12 +2445,8 @@ __device__ __forceinline__ float dequant_q4(
     int nibble = (raw & 0x8u) ? (int)raw - 16 : (int)raw;
 
     // bf16 bits → f32: the bf16 bit pattern is the high 16 bits of f32, so widening = left shift 16.
-    // The scales buffer stores one bf16 per f32 word (low 16 bits = bf16, high 16 = zero); extract
-    // the low 16 bits and shift into the high half, then reinterpret as f32.
-    unsigned int scale_lo = __float_as_uint(q_scales_f32[n * n_groups + group_idx]) & 0xFFFFu;
-    unsigned int bias_lo = __float_as_uint(q_biases_f32[n * n_groups + group_idx]) & 0xFFFFu;
-    unsigned int scale_bits = scale_lo << 16;
-    unsigned int bias_bits = bias_lo << 16;
+    unsigned int scale_bits = (unsigned int)q_scales[n * n_groups + group_idx] << 16;
+    unsigned int bias_bits = (unsigned int)q_biases[n * n_groups + group_idx] << 16;
     float scale = __uint_as_float(scale_bits);
     float bias = __uint_as_float(bias_bits);
     return (float)nibble * scale + bias;

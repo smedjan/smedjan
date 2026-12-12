@@ -679,9 +679,11 @@ impl Tensor {
                     k as u32,
                 );
             } else {
-                // precise fp32 path (gradchecks / simdgroup-off): no fp16 cast, so finite-difference
-                // perturbations register and gradients are not corrupted by fp16 rounding.
-                compute::gpu_matmul(
+                // precise fp32 path (gradchecks / simdgroup-off): `matmul_tiled_fp32` keeps the
+                // shared tiles in float (no half cast, no ±65504 clamp), so large-magnitude inputs
+                // survive and finite-difference perturbations register. `gpu_matmul` is NOT that
+                // kernel — it stages half tiles and clamps, so it would silently truncate here.
+                compute::gpu_matmul_fp32(
                     &self.ctx,
                     &self.buffer,
                     &other.buffer,
@@ -692,21 +694,23 @@ impl Tensor {
                 );
             }
         } else if batch_a == batch_b {
-            // Equal batch dims: single-dispatch batched FP16 matmul (1 GPU dispatch for all batches)
-            let a_f16 = self.cast_to_f16();
-            let b_f16 = other.cast_to_f16();
-            compute::gpu_batched_matmul_f16(
-                &self.ctx,
-                &a_f16,
-                &b_f16,
-                &out_buf,
-                compute::BatchedDims {
-                    batch: batch as u32,
-                    m: m as u32,
-                    n: n as u32,
-                    k: k as u32,
-                },
-            );
+            // Equal batch dims: single-dispatch batched matmul (1 GPU dispatch for all batches).
+            // Honours the precision flags exactly like the 2-D path above: the hardware MMA path
+            // pre-casts to fp16, otherwise stay in fp32 (batched_matmul has no bf16 kernel, so
+            // bf16_matmul_enabled() falls through to the fp32 batched path — never fp16).
+            let bd = compute::BatchedDims {
+                batch: batch as u32,
+                m: m as u32,
+                n: n as u32,
+                k: k as u32,
+            };
+            if compute::simdgroup_matmul_enabled() {
+                let a_f16 = self.cast_to_f16();
+                let b_f16 = other.cast_to_f16();
+                compute::gpu_batched_matmul_f16(&self.ctx, &a_f16, &b_f16, &out_buf, bd);
+            } else {
+                compute::gpu_batched_matmul(&self.ctx, &self.buffer, &other.buffer, &out_buf, bd);
+            }
         } else {
             // Broadcast: one operand has batch=1. Single-dispatch batched FP32 matmul
             // with the unbatched operand repeated via gpu_repeat_kv-style expansion.
@@ -893,11 +897,26 @@ impl Tensor {
         assert_eq!(k, other.shape[0], "inner dimensions must match");
 
         let out_buf = self.ctx.alloc_buffer(m * n * 4);
-        let a_f16 = self.cast_to_f16();
-        let b_f16 = other.cast_to_f16();
-        compute::gpu_matmul_f16(
-            &self.ctx, &a_f16, &b_f16, &out_buf, m as u32, n as u32, k as u32,
-        );
+        if compute::simdgroup_matmul_enabled() {
+            // fp16 MMA fast path (training/inference default), same routing rule as `matmul`.
+            let a_f16 = self.cast_to_f16();
+            let b_f16 = other.cast_to_f16();
+            compute::gpu_matmul_simdgroup_f16(
+                &self.ctx, &a_f16, &b_f16, &out_buf, m as u32, n as u32, k as u32,
+            );
+        } else {
+            // Precise fp32 path: was unconditionally fp16 here, which silently truncated the
+            // frozen base matmul to ±65504 even with the precise flag set.
+            compute::gpu_matmul_fp32(
+                &self.ctx,
+                &self.buffer,
+                &other.buffer,
+                &out_buf,
+                m as u32,
+                n as u32,
+                k as u32,
+            );
+        }
 
         let out_id = autograd::next_id();
         let out = Tensor {
