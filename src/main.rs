@@ -44,6 +44,8 @@ mod tokenizer;
 mod train;
 
 #[cfg(test)]
+mod audit_tests;
+#[cfg(test)]
 mod tests;
 
 use clap::{Parser, Subcommand};
