@@ -848,14 +848,16 @@ pub fn config_from_hf_qwen35(path: &str) -> std::io::Result<crate::gated_deltane
 
 /// MLX-style affine int4 (group-size 64) packed-weight dequantization.
 ///
-/// Storage layout (per the Qwythos-9B Q4 artifact):
+/// Storage layout (MLX affine quantization, `mx.quantize`):
 ///   - `weight`: `U32` tensor of shape `[out, in_packed]` where `in_packed = in / 8` — each `U32`
-///     packs 8 signed int4 nibbles, **little-endian nibble order** (nibble 0 = bits 0..3, etc.).
+///     packs 8 **unsigned** int4 codes, **little-endian nibble order** (nibble 0 = bits 0..3, ...).
 ///   - `scales`: `BF16` shape `[out, in/64]` — one scale per group of 64 input features.
 ///   - `biases`: `BF16` same shape as `scales`.
 ///
-/// Dequantization: `w[o, i] = nibble(o, i) · scales[o, i/64] + biases[o, i/64]`, where `nibble` is
-/// sign-extended 4-bit (range `[-8, 7]`). `out` and `in` are the logical (dequantized) dims.
+/// Dequantization: `w[o, i] = code(o, i) · scales[o, i/64] + biases[o, i/64]`, where `code` is the
+/// unsigned 4-bit value (`0..=15`); the sign lives in the bias, not in a two's-complement nibble.
+/// This is MLX's own equation (`mlx/backend/metal/kernels/quantized.h`: `w = (w & 0xf) * scale +
+/// bias`, also `qdot` / `qouter`). `out` and `in` are the logical (dequantized) dims.
 ///
 /// Returns row-major `[out * in]` f32. `name` is for diagnostics.
 pub fn dequant_int4_affine(
@@ -923,9 +925,8 @@ pub fn dequant_int4_affine(
                     weight_u32[w_row_off + pack_idx * 4 + 2],
                     weight_u32[w_row_off + pack_idx * 4 + 3],
                 ]);
-                let raw = ((u >> (nibble_idx * 4)) & 0xF) as i8;
-                let nibble = if raw & 0x8 != 0 { raw - 16 } else { raw };
-                dst[o * inp + i] = nibble as f32 * scale + bias;
+                let code = ((u >> (nibble_idx * 4)) & 0xF) as f32;
+                dst[o * inp + i] = code * scale + bias;
             }
         }
     }
@@ -1574,19 +1575,17 @@ mod dtype_tests {
     }
 
     #[test]
-    fn int4_affine_dequant_roundtrips_known_values() {
+    fn int4_affine_dequant_matches_mlx_reference() {
         use super::dequant_int4_affine;
         // 1 output row, 8 inputs (1 group of 8, group_size=8 here for a tight test).
-        // Pack 8 nibbles into one U32: nibble i = (-1)^i * i, i.e. [0,1,-2,3,-4,5,-6,7].
-        let nibbles: [i8; 8] = [0, 1, -2, 3, -4, 5, -6, 7];
+        // MLX affine int4 packs UNSIGNED codes: code i = 0..=15, little-endian nibble order.
+        // Reference equation (mlx/backend/metal/kernels/quantized.h, `dequantize` / `qdot`):
+        //   w[i] = code(i) * scale + bias
+        // The sign lives in the bias — there is no two's-complement nibble to sign-extend.
+        let codes: [u8; 8] = [0, 1, 2, 3, 7, 8, 14, 15];
         let mut packed: u32 = 0;
-        for (i, n) in nibbles.iter().enumerate() {
-            let raw: u32 = if *n < 0 {
-                ((*n as u8) & 0xF) as u32
-            } else {
-                *n as u32
-            };
-            packed |= (raw & 0xF) << (i * 4);
+        for (i, c) in codes.iter().enumerate() {
+            packed |= ((*c & 0xF) as u32) << (i * 4);
         }
         let weight: Vec<u8> = packed.to_le_bytes().to_vec(); // 4 bytes
         // scale=2.0, bias=0.5 (bf16). 1 group, 1 row.
@@ -1594,10 +1593,12 @@ mod dtype_tests {
         let bias_bf16 = (0x3F00u16).to_le_bytes().to_vec(); // bf16 0.5
         // group_size=8 → n_groups=1.
         let out = dequant_int4_affine(&weight, &scale_bf16, &bias_bf16, 1, 8, 8, "test").unwrap();
-        let want: Vec<f32> = nibbles.iter().map(|n| *n as f32 * 2.0 + 0.5).collect();
+        let want: Vec<f32> = codes.iter().map(|c| *c as f32 * 2.0 + 0.5).collect();
         for (i, (g, w)) in out.iter().zip(want.iter()).enumerate() {
-            assert!((g - w).abs() < 1e-4, "nibble {i}: got {g} want {w}");
+            assert!((g - w).abs() < 1e-4, "code {i}: got {g} want {w}");
         }
+        // A code >= 8 must stay positive (a signed nibble would flip it to a negative value).
+        assert!(out[5] > 0.0, "code 8 decoded negative: {}", out[5]);
     }
 
     #[test]
@@ -1689,6 +1690,10 @@ mod dtype_tests {
             ));
         }
         // Helper: encode one row of int4-packed weights given logical [out, in] f32 values.
+        // MLX affine int4: the packed value is the UNSIGNED code `w - bias` (scale 1, bias -8 here),
+        // so the whole `[-8, 7]` range is representable as codes `0..=15`.
+        const Q_SCALE: f32 = 1.0;
+        const Q_BIAS: f32 = -8.0;
         fn encode_q(vals: &[f32], out: usize, inp: usize, group_size: usize) -> Vec<u8> {
             assert_eq!(vals.len(), out * inp);
             let in_packed = inp / 8;
@@ -1697,8 +1702,9 @@ mod dtype_tests {
                 for ig in 0..inp / group_size {
                     for j in 0..group_size {
                         let i = ig * group_size + j;
-                        let raw = (vals[o * inp + i] as i32) as i8;
-                        let nibble: u8 = (raw as u8) & 0xF;
+                        let code = (((vals[o * inp + i] - Q_BIAS) / Q_SCALE).round() as i32)
+                            .clamp(0, 15) as u8;
+                        let nibble: u8 = code & 0xF;
                         let pack_idx = i / 8;
                         let off = (o * in_packed + pack_idx) * 4;
                         let mut u = u32::from_le_bytes([
@@ -1733,8 +1739,8 @@ mod dtype_tests {
             let mut scales = Vec::new();
             let mut biases = Vec::new();
             for _ in 0..(out * n_groups) {
-                scales.extend(bf16(1.0));
-                biases.extend(bf16(0.0));
+                scales.extend(bf16(Q_SCALE));
+                biases.extend(bf16(Q_BIAS));
             }
             add_u32(
                 blob,
@@ -2120,26 +2126,22 @@ mod dtype_tests {
         let in_packed = k / 8;
         let n_groups = k / gs;
 
-        // Build a known int4 weight: nibbles = ((i+j) % 9) - 4 → range [-4, 4], packed into U32.
+        // Build a known MLX-affine int4 weight: UNSIGNED codes 0..=15, little-endian nibble
+        // order, so codes >= 8 must decode positive (the old signed convention flipped them).
         let mut weight_u32: Vec<u8> = vec![0u8; n * in_packed * 4];
         for o in 0..n {
             for pack_idx in 0..in_packed {
                 let mut packed: u32 = 0;
                 for ni in 0..8 {
                     let ki = pack_idx * 8 + ni;
-                    let val: i32 = (((o + ki) % 9) as i32) - 4; // [-4, 4]
-                    let nibble: u32 = if val < 0 {
-                        ((val + 16) as u8) as u32 & 0xF
-                    } else {
-                        val as u32 & 0xF
-                    };
-                    packed |= nibble << (ni * 4);
+                    let code: u32 = ((o + ki) % 16) as u32;
+                    packed |= (code & 0xF) << (ni * 4);
                 }
                 let off = (o * in_packed + pack_idx) * 4;
                 weight_u32[off..off + 4].copy_from_slice(&packed.to_le_bytes());
             }
         }
-        // Scales = 1.0, biases = 0.5 (BF16) → dequant = nibble * 1.0 + 0.5.
+        // Scales = 1.0, biases = 0.5 (BF16) → dequant = code * 1.0 + 0.5.
         let bf16 = |f: f32| -> Vec<u8> {
             let bits = (f.to_bits() >> 16) as u16;
             bits.to_le_bytes().to_vec()
@@ -2164,9 +2166,8 @@ mod dtype_tests {
                     weight_u32[off + 2],
                     weight_u32[off + 3],
                 ]);
-                let raw = ((packed >> (nibble_idx * 4)) & 0xF) as i32;
-                let nibble = if raw & 0x8 != 0 { raw - 16 } else { raw };
-                weight_f32[o * k + ki] = nibble as f32 * 1.0 + 0.5;
+                let code = ((packed >> (nibble_idx * 4)) & 0xF) as f32;
+                weight_f32[o * k + ki] = code * 1.0 + 0.5;
             }
         }
         // Activation A [m, k] — deterministic values.
@@ -2224,7 +2225,8 @@ mod dtype_tests {
         let in_packed = k / 8;
         let n_groups = k / gs;
 
-        // Known int4 weight: nibbles = ((o + k) % 9) - 4 (same as the qmatmul test).
+        // Known MLX-affine int4 weight: logical value ((o + k) % 9) - 4 in [-4, 4], packed as the
+        // UNSIGNED code `value - bias` with bias -8 (so codes are 4..=12: every value in range).
         let mut weight_u32: Vec<u8> = vec![0u8; n * in_packed * 4];
         for o in 0..n {
             for pack_idx in 0..in_packed {
@@ -2232,12 +2234,8 @@ mod dtype_tests {
                 for ni in 0..8 {
                     let ki = pack_idx * 8 + ni;
                     let val: i32 = (((o + ki) % 9) as i32) - 4;
-                    let nibble: u32 = if val < 0 {
-                        ((val + 16) as u8) as u32 & 0xF
-                    } else {
-                        val as u32 & 0xF
-                    };
-                    packed |= nibble << (ni * 4);
+                    let code = (val + 8) as u32 & 0xF;
+                    packed |= code << (ni * 4);
                 }
                 let off = (o * in_packed + pack_idx) * 4;
                 weight_u32[off..off + 4].copy_from_slice(&packed.to_le_bytes());
@@ -2248,17 +2246,18 @@ mod dtype_tests {
         let mut biases_bytes = Vec::new();
         for _ in 0..(n * n_groups) {
             scales_bytes.extend(bf16(1.0));
-            biases_bytes.extend(bf16(0.5));
+            biases_bytes.extend(bf16(-8.0));
         }
 
-        // CPU reference: dequant + dot product for M=1.
+        // CPU reference: dequant (code * scale + bias) + dot product for M=1.
         let a_vals: Vec<f32> = (0..k).map(|i| ((i * 7 % 13) as f32 - 6.0) * 0.1).collect();
         let mut cpu_c = vec![0.0f32; n];
         for (o, cpu_c_o) in cpu_c.iter_mut().enumerate().take(n) {
             let mut acc = 0.0;
             for (ki, &a_val) in a_vals.iter().enumerate().take(k) {
-                let nibble = (((o + ki) % 9) as i32) - 4;
-                let w = nibble as f32 * 1.0 + 0.5;
+                let val = (((o + ki) % 9) as i32) - 4;
+                let code = (val + 8) as f32;
+                let w = code * 1.0 + -8.0;
                 acc += a_val * w;
             }
             *cpu_c_o = acc;

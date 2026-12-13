@@ -561,11 +561,14 @@ kernel void matmul_simdgroup_trans_b(
 /// **Fused int4-dequant + GEMM** (the quantized matmul that lets a 9B model fit in 16 GB).
 ///
 /// Computes `C[M,N] = A[M,K] @ B_q[N,K]^T` where B_q is stored as MLX affine-int4:
-///   - `q_weight`: U32 packed `[N, K/8]` — each U32 holds 8 signed int4 nibbles (little-endian
-///     nibble order: nibble i = bits `i*4..i*4+3`).
+///   - `q_weight`: U32 packed `[N, K/8]` — each U32 holds 8 **unsigned** int4 codes (little-endian
+///     nibble order: code i = bits `i*4..i*4+3`).
 ///   - `q_scales`: BF16 `[N, K/group_size]` — one scale per group of `group_size` input features.
 ///   - `q_biases`: BF16 `[N, K/group_size]` — one bias per group.
-///   - Dequant: `B[n,k] = nibble(q_weight[n, k/8], k%8) * q_scales[n, k/group_size] + q_biases[n, k/group_size]`
+///   - Dequant: `B[n,k] = code(q_weight[n, k/8], k%8) * q_scales[n, k/group_size] + q_biases[n, k/group_size]`
+///
+/// The sign lives in the bias, not in a two's-complement nibble — this is MLX's own equation
+/// (`mlx/backend/metal/kernels/quantized.h`: `w = (w & 0xf) * scale + bias`).
 ///
 /// The dequant happens inside the B-slab load, per-element, so the weight never expands to f32
 /// in global memory — it stays 5 GB of int4+scales+biases on the GPU. The A slab and the MMA
@@ -602,8 +605,9 @@ inline float dequant_q4(
 
     uint packed = q_weight[n * in_packed + pack_idx];
     uint raw = (packed >> (nibble_idx * 4)) & 0xF;
-    // Sign-extend 4-bit to int: values 8..15 are negative (-8..-1).
-    int nibble = (raw & 0x8) ? (int)raw - 16 : (int)raw;
+    // Unsigned 4-bit code (0..=15): the sign lives in the bias (MLX affine int4), so there is no
+    // two's-complement sign extension here.
+    float code = (float)raw;
 
     // BF16 → f32: the bf16 bit pattern is the high 16 bits of the f32, so widening is a left shift.
     // Reading as ushort (16-bit unsigned) gives the raw bf16 bits; shift left 16 to get f32 bits.
@@ -611,7 +615,7 @@ inline float dequant_q4(
     uint bias_bits = (uint)q_biases[n * n_groups + group_idx] << 16;
     float scale = as_type<float>(scale_bits);
     float bias = as_type<float>(bias_bits);
-    return (float)nibble * scale + bias;
+    return code * scale + bias;
 }
 
 kernel void matmul_qint4_trans_b(
@@ -761,8 +765,8 @@ kernel void matmul_qint4_decode(
 
         uint packed = q_weight[n * in_packed + pack_idx];
         uint raw = (packed >> (nibble_idx * 4)) & 0xF;
-        // Sign-extend 4-bit to int8.
-        int nibble = (raw & 0x8) ? (int)raw - 16 : (int)raw;
+        // Unsigned 4-bit code (0..=15): the sign lives in the bias (MLX affine int4).
+        float code = (float)raw;
 
         // BF16 → f32: widen by shifting left 16 bits (BF16 is the high 16 of f32).
         uint scale_bits = (uint)q_scales[n * n_groups + group_idx] << 16;
@@ -770,7 +774,7 @@ kernel void matmul_qint4_decode(
         float scale = as_type<float>(scale_bits);
         float bias = as_type<float>(bias_bits);
 
-        float w = (float)nibble * scale + bias;
+        float w = code * scale + bias;
         float a = activation[k];
         local_acc += a * w;
     }

@@ -2441,15 +2441,16 @@ __device__ __forceinline__ float dequant_q4(
 
     unsigned int packed = q_weight[n * in_packed + pack_idx];
     unsigned int raw = (packed >> (nibble_idx * 4)) & 0xFu;
-    // Sign-extend 4-bit to int: values 8..15 are negative (-8..-1).
-    int nibble = (raw & 0x8u) ? (int)raw - 16 : (int)raw;
+    // Unsigned 4-bit code (0..=15): the sign lives in the bias (MLX affine int4), so there is no
+    // two's-complement sign extension.
+    float code = (float)raw;
 
     // bf16 bits → f32: the bf16 bit pattern is the high 16 bits of f32, so widening = left shift 16.
     unsigned int scale_bits = (unsigned int)q_scales[n * n_groups + group_idx] << 16;
     unsigned int bias_bits = (unsigned int)q_biases[n * n_groups + group_idx] << 16;
     float scale = __uint_as_float(scale_bits);
     float bias = __uint_as_float(bias_bits);
-    return (float)nibble * scale + bias;
+    return code * scale + bias;
 }
 
 // Tiled quantized matmul: C[M,N] = A[M,K] @ B_q[N,K]^T. 32×32 tile, 64 threads (8×8 thread-tile,
