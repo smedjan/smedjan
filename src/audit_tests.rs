@@ -499,9 +499,6 @@ fn pack_unsigned(vals: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "proves an OPEN defect: the int4 path sign-extends the nibble while MLX affine \
-            int4 (mlx/backend/metal/kernels/quantized.h: scale*q_unsigned + bias) does not. \
-            Run with `cargo test -- --ignored` to reproduce."]
 fn audit_int4_dequant_matches_mlx_convention() {
     let out = 1usize;
     let inp = 64usize; // one MLX group at group_size 64
@@ -523,10 +520,10 @@ fn audit_int4_dequant_matches_mlx_convention() {
             .expect("dequant");
     let mut worst = 0.0f32;
     let mut worst_i = 0usize;
-    for i in 0..inp {
+    for (i, g) in got.iter().enumerate() {
         let q = (i % 16) as f32; // unsigned, as MLX stores it
         let want = q * 0.1 + -0.75;
-        let d = (got[i] - want).abs();
+        let d = (g - want).abs();
         if d > worst {
             worst = d;
             worst_i = i;
@@ -535,15 +532,13 @@ fn audit_int4_dequant_matches_mlx_convention() {
     assert!(
         worst < 0.02,
         "int4 dequant disagrees with MLX affine convention: worst {worst} at i={worst_i} \
-         (got {}, mlx {}) — the code sign-extends the nibble",
+         (got {}, mlx {}) — the code must use the unsigned code",
         got[worst_i],
         (worst_i % 16) as f32 * 0.1 - 0.75
     );
 }
 
 #[test]
-#[ignore = "proves an OPEN defect: same MLX-affine convention break as the CPU dequant, in the \
-            fused qmatmul kernel. Run with `cargo test -- --ignored` to reproduce."]
 fn audit_qmatmul_matches_mlx_convention() {
     let ctx = ctx();
     let (m, n, k) = (1usize, 2usize, 64usize);
@@ -569,10 +564,10 @@ fn audit_qmatmul_matches_mlx_convention() {
         qw.qmatmul(&ta).to_vec()
     });
     let mut want = vec![0.0f32; m * n];
-    for j in 0..n {
-        for p in 0..k {
+    for (j, slot) in want.iter_mut().enumerate() {
+        for (p, a) in a_vals.iter().enumerate() {
             let q = ((j + 3 * (p / 8) + (p % 8)) % 16) as f32;
-            want[j] += a_vals[p] * (q * 0.1 + -0.75);
+            *slot += a * (q * 0.1 + -0.75);
         }
     }
     let d = max_abs_diff(&got, &want);

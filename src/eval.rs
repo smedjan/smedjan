@@ -593,3 +593,48 @@ pub fn longctx_eval_set(
     }
     examples
 }
+
+/// Parse `--longctx-lengths` (comma-separated context lengths, each > 0) for `smedjan eval`.
+pub fn parse_longctx_lengths(value: &str) -> Result<Vec<usize>, String> {
+    let mut out = Vec::new();
+    for raw in value.split(',') {
+        let part = raw.trim();
+        if part.is_empty() {
+            return Err("--longctx-lengths entries must not be empty".to_string());
+        }
+        let len = part
+            .parse::<usize>()
+            .map_err(|_| format!("invalid --longctx-lengths entry '{part}'"))?;
+        if len == 0 {
+            return Err("--longctx-lengths entries must be greater than 0".to_string());
+        }
+        out.push(len);
+    }
+    if out.is_empty() {
+        Err("--longctx-lengths must include at least one length".to_string())
+    } else {
+        Ok(out)
+    }
+}
+
+pub fn parse_longctx_depths(value: &str) -> Result<Vec<f32>, String> {
+    let mut out = Vec::new();
+    for raw in value.split(',') {
+        let part = raw.trim();
+        if part.is_empty() {
+            return Err("--longctx-depths entries must not be empty".to_string());
+        }
+        let depth = part
+            .parse::<f32>()
+            .map_err(|_| format!("invalid --longctx-depths entry '{part}'"))?;
+        if !depth.is_finite() || !(0.0..=1.0).contains(&depth) {
+            return Err("--longctx-depths entries must be finite and in [0, 1]".to_string());
+        }
+        out.push(depth);
+    }
+    if out.is_empty() {
+        Err("--longctx-depths must include at least one depth".to_string())
+    } else {
+        Ok(out)
+    }
+}

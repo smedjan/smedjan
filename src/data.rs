@@ -71,6 +71,11 @@ impl Dataset {
     pub fn len(&self) -> usize {
         self.len
     }
+
+    /// No tokens in the dataset (`len() == 0`).
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
 }
 
 /// Prepare a dataset: tokenize raw text and write as binary u32 array.

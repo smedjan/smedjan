@@ -630,9 +630,42 @@ pub fn sft_train(ctx: &Arc<MetalContext>, config: &SftConfig) -> std::io::Result
         // Gradient clipping (handles its own batching internally)
         clip_gradients_sft(ctx, &model, config.max_grad_norm);
 
-        // Optimizer step (batched — one sync for all params instead of per-param)
+        // Divergence check BEFORE the step: a non-finite loss/gradient must not be written into
+        // the weights. It used to run after `optimizer.step`, so a NaN step was always applied.
+        let loss_val_raw = loss_tensor.to_vec()[0];
+        // The logged/checked loss is the objective that was optimised: CE is the mean over ALL
+        // positions, while the gradient below is masked and renormalised to 1/unmasked_count, so
+        // scale it by total/unmasked (the KL term is already normalised to 1/n_targets).
+        let loss_val = if response_frac > 0.0 {
+            loss_val_raw / response_frac
+        } else {
+            loss_val_raw
+        };
+        if loss_val.is_nan() || loss_val.is_infinite() {
+            eprintln!(
+                "FATAL: SFT loss is {} at step {}. Training diverged.",
+                loss_val, step
+            );
+            eprintln!("Try: lower --lr or check SFT data quality.");
+            autograd::zero_grads_recycle();
+            autograd::clear_tape();
+            autograd::clear_recompute_registry();
+            return Err(Error::other(format!(
+                "SFT loss became non-finite at step {step}: {loss_val}"
+            )));
+        }
+
+        // Optimizer step (batched — one sync for all params instead of per-param). A batch with
+        // no response token (all prompt/padding) has an all-zero masked gradient, so stepping it
+        // would be a silent no-op burn — skip it and say so.
+        if response_frac == 0.0 {
+            eprintln!(
+                "WARN: SFT step {} has no response tokens (all prompt/padding); skipping the step",
+                step
+            );
+        }
         ctx.begin_batch();
-        if lr > 1e-10 {
+        if lr > 1e-10 && response_frac > 0.0 {
             optimizer.step(lr);
         }
         ctx.flush_batch();
@@ -645,18 +678,6 @@ pub fn sft_train(ctx: &Arc<MetalContext>, config: &SftConfig) -> std::io::Result
 
         let tokens_this_step = (config.batch_size * config.seq_len) as u64;
         total_tokens += tokens_this_step;
-
-        let loss_val = loss_tensor.to_vec()[0];
-        if loss_val.is_nan() || loss_val.is_infinite() {
-            eprintln!(
-                "FATAL: SFT loss is {} at step {}. Training diverged.",
-                loss_val, step
-            );
-            eprintln!("Try: lower --lr or check SFT data quality.");
-            return Err(Error::other(format!(
-                "SFT loss became non-finite at step {step}: {loss_val}"
-            )));
-        }
 
         // Logging
         if step % config.log_interval == 0 {

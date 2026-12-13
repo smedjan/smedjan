@@ -984,7 +984,8 @@ mod suite {
         let mut file = std::fs::File::create(&path).unwrap();
 
         file.write_all(b"AMQZ").unwrap();
-        file.write_all(&1u32.to_le_bytes()).unwrap();
+        // v2 file format: config carries the forward-affecting knobs after n_kv_heads.
+        file.write_all(&2u32.to_le_bytes()).unwrap();
         file.write_all(&0u32.to_le_bytes()).unwrap();
         file.write_all(&cfg.vocab_size.to_le_bytes()).unwrap();
         file.write_all(&(cfg.d_model as u32).to_le_bytes()).unwrap();
@@ -997,6 +998,13 @@ mod suite {
         file.write_all(&cfg.rope_theta.to_le_bytes()).unwrap();
         file.write_all(&cfg.norm_eps.to_le_bytes()).unwrap();
         file.write_all(&(cfg.n_kv_heads as u32).to_le_bytes())
+            .unwrap();
+        file.write_all(&(cfg.sliding_window as u32).to_le_bytes())
+            .unwrap();
+        file.write_all(&cfg.yarn_scale.to_le_bytes()).unwrap();
+        file.write_all(&(cfg.yarn_orig_max_seq as u32).to_le_bytes())
+            .unwrap();
+        file.write_all(&(if cfg.bitnet { 1u32 } else { 0u32 }).to_le_bytes())
             .unwrap();
         file.write_all(&[4u8]).unwrap();
         file.write_all(&32u32.to_le_bytes()).unwrap();
@@ -1160,19 +1168,19 @@ mod suite {
     #[test]
     fn longctx_cli_parsers_reject_invalid_entries() {
         assert_eq!(
-            crate::parse_longctx_lengths("128, 256").unwrap(),
+            crate::eval::parse_longctx_lengths("128, 256").unwrap(),
             vec![128, 256]
         );
         assert_eq!(
-            crate::parse_longctx_depths("0, 0.5, 1").unwrap(),
+            crate::eval::parse_longctx_depths("0, 0.5, 1").unwrap(),
             vec![0.0, 0.5, 1.0]
         );
-        assert!(crate::parse_longctx_lengths("128,,256").is_err());
-        assert!(crate::parse_longctx_lengths("0").is_err());
-        assert!(crate::parse_longctx_lengths("abc").is_err());
-        assert!(crate::parse_longctx_depths("").is_err());
-        assert!(crate::parse_longctx_depths("NaN").is_err());
-        assert!(crate::parse_longctx_depths("1.01").is_err());
+        assert!(crate::eval::parse_longctx_lengths("128,,256").is_err());
+        assert!(crate::eval::parse_longctx_lengths("0").is_err());
+        assert!(crate::eval::parse_longctx_lengths("abc").is_err());
+        assert!(crate::eval::parse_longctx_depths("").is_err());
+        assert!(crate::eval::parse_longctx_depths("NaN").is_err());
+        assert!(crate::eval::parse_longctx_depths("1.01").is_err());
     }
 
     #[test]

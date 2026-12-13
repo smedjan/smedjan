@@ -490,19 +490,13 @@ pub fn swiglu_q(
 ) -> Tensor {
     let (b, s, d) = (x.shape[0], x.shape[1], x.shape[2]);
     let xf = x.reshape(vec![b * s, d]);
-    let g = match q_gate {
-        Some(q) => q.qmatmul(&xf),
-        None => xf.matmul(f_gate),
-    };
-    let u = match q_up {
-        Some(q) => q.qmatmul(&xf),
-        None => xf.matmul(f_up),
-    };
+    // Route through `qmul` so the M=1 decode kernel (SIMD-group-per-neuron) is used for the FFN
+    // projections too: they are the dominant FLOPs at decode, and this path used the tiled GEMM
+    // unconditionally, so "auto-routes at M=1" only held for the attention projections.
+    let g = qmul(&xf, q_gate, f_gate);
+    let u = qmul(&xf, q_up, f_up);
     let out = g.silu_gate(&u);
-    match q_down {
-        Some(q) => q.qmatmul(&out).reshape(vec![b, s, d]),
-        None => out.matmul(f_down).reshape(vec![b, s, d]),
-    }
+    qmul(&out, q_down, f_down).reshape(vec![b, s, d])
 }
 
 /// Matmul that uses the quantized weight when available, falls back to f32 otherwise.
@@ -629,12 +623,7 @@ pub struct AttnGeom {
 /// `q_proj` stores `[d, n_h*hd*2]` (doubled): first half is q, second half is the output-gate.
 /// `q_norm` and `k_norm` are separate `[hd]` tensors (placeholder shared one `qk_norm`).
 /// Gate applied as `o * sigmoid(gate)` then `o_proj`, same as placeholder.
-pub fn qwen3_full_attention_mixer_strict(
-    x: &Tensor,
-    w: &OwnedFull,
-    geom: &AttnGeom,
-    kv_cache: Option<&mut crate::kv_cache::KvCache>,
-) -> Tensor {
+pub fn qwen3_full_attention_mixer_strict(x: &Tensor, w: &OwnedFull, geom: &AttnGeom) -> Tensor {
     let (n_h, n_kv, hd, rot_dim, rope_theta) =
         (geom.n_h, geom.n_kv, geom.hd, geom.rot_dim, geom.rope_theta);
     let (batch, seq, dmodel) = (x.shape[0], x.shape[1], x.shape[2]);
@@ -689,46 +678,10 @@ pub fn qwen3_full_attention_mixer_strict(
     );
     let vh_new = fold(v_new);
 
-    // KV-cache: if provided, append the new K/V and compute attention over the full context.
-    // At decode (seq=1), this makes attention O(1) per token — the cache grows by one row per step.
-    let (kh, vh, total_seq, used_cache) = if let Some(cache) = kv_cache {
-        // Extract the new K/V for the current token(s) and append to cache.
-        let kh_new_flat = kh_new.reshape(vec![batch * n_kv, seq * hd]).to_vec();
-        let vh_new_flat = vh_new.reshape(vec![batch * n_kv, seq * hd]).to_vec();
-        // For batch=1, seq=1: kh_new_flat has n_kv * hd values.
-        // Append each head's K/V to the cache.
-        for h in 0..n_kv {
-            let k_row = &kh_new_flat[h * hd..(h + 1) * hd];
-            let v_row = &vh_new_flat[h * hd..(h + 1) * hd];
-            cache.append(k_row, v_row);
-        }
-        // Build the full K/V tensors from the cache.
-        let kh_tensor = cache.k_tensor(&x.ctx);
-        let vh_tensor = cache.v_tensor(&x.ctx);
-        let total = cache.seq_len;
-        // Reshape to [batch, n_kv, total, hd] — for batch=1, this is [1, n_kv, total, hd].
-        // The cache stores [seq, n_kv * hd] row-major, so reshape to [total, n_kv, hd] then transpose.
-        let kh_full = kh_tensor.reshape(vec![total, n_kv * hd]);
-        // Expand to n_h heads (GQA: repeat each KV head rep times).
-        let kh_expanded = expand_heads(&kh_full.reshape(vec![total, n_kv * hd]), n_kv, rep, hd);
-        let kh_4d = crate::attention::transpose_bsh_to_bhs(
-            &kh_expanded.reshape(vec![1, total, n_h * hd]),
-            1,
-            total,
-            n_h,
-            hd,
-        );
-        let vh_4d = crate::attention::transpose_bsh_to_bhs(
-            &vh_tensor.reshape(vec![1, total, n_h * hd]),
-            1,
-            total,
-            n_h,
-            hd,
-        );
-        (kh_4d, vh_4d, total, true)
-    } else {
-        (kh_new, vh_new, seq, false)
-    };
+    // No KV cache here: the Qwen3.5 decode path recomputes the prefix. The cached variant was
+    // dead code (never called with Some) whose per-head append, [seq, n_kv*hd] layout and RoPE
+    // offset 0 were all wrong — see BACKLOG's mixer-decode item.
+    let (kh, vh, total_seq) = (kh_new, vh_new, seq);
 
     let scale = 1.0 / (hd as f32).sqrt();
     let probs = qh
@@ -740,19 +693,8 @@ pub fn qwen3_full_attention_mixer_strict(
         total_seq,
         n_h * hd,
     ]);
-    // When using KV-cache, the output covers all cached tokens, but we only need the last token's
-    // output for decode. Slice the last `seq` positions.
-    let o_decode = if used_cache && total_seq > seq {
-        o.slice_flat(
-            (total_seq - seq) * n_h * hd,
-            seq * n_h * hd,
-            vec![batch, seq, n_h * hd],
-        )
-    } else {
-        o
-    };
     let gate = gate_out.reshape(vec![batch, seq, n_h * hd]);
-    let og = output_gate(&o_decode, &gate).reshape(vec![batch * seq, n_h * hd]);
+    let og = output_gate(&o, &gate).reshape(vec![batch * seq, n_h * hd]);
     qmul(&og, &w.q_w_o, &w.w_o).reshape(vec![batch, seq, dmodel])
 }
 
@@ -801,22 +743,11 @@ impl Qwen35Model {
     /// Forward over embedded inputs `x:[batch,seq,d_model]` → logits `[batch,seq,vocab]`.
     /// Pre-norm transformer: norm → mixer → residual; norm → SwiGLU → residual; final norm; lm_head.
     pub fn forward(&self, x: &Tensor) -> Tensor {
-        self.forward_with_cache(x, None)
-    }
-
-    /// **Decode forward** with optional KV-cache for the full-attention layers. When `kv_cache`
-    /// is provided, each FA layer appends its new K/V and computes attention over the full cached
-    /// context — O(1) per new token. The 24 DeltaNet layers are already O(1) via their recurrent state.
-    pub fn forward_with_cache(
-        &self,
-        x: &Tensor,
-        mut kv_cache: Option<&mut crate::kv_cache::ModelKvCache>,
-    ) -> Tensor {
         let c = &self.cfg;
         let eps = c.rms_norm_eps;
         let rot = (c.head_dim as f32 * c.partial_rotary_factor) as usize;
         let mut h = x.clone();
-        for (li, layer) in self.layers.iter().enumerate() {
+        for layer in self.layers.iter() {
             let normed = h.rms_norm(&layer.ln1, eps);
             let mixed = if c.strict_qwen35 {
                 match &layer.mixer {
@@ -829,22 +760,17 @@ impl Qwen35Model {
                         c.linear_conv_kernel_dim,
                         eps,
                     ),
-                    Mixer::Full(f) => {
-                        // Extract the cache for this layer if available.
-                        let layer_cache = kv_cache.as_mut().and_then(|c| c.caches[li].as_mut());
-                        qwen3_full_attention_mixer_strict(
-                            &normed,
-                            f,
-                            &AttnGeom {
-                                n_h: c.num_attention_heads,
-                                n_kv: c.num_key_value_heads,
-                                hd: c.head_dim,
-                                rot_dim: rot,
-                                rope_theta: c.rope_theta,
-                            },
-                            layer_cache,
-                        )
-                    }
+                    Mixer::Full(f) => qwen3_full_attention_mixer_strict(
+                        &normed,
+                        f,
+                        &AttnGeom {
+                            n_h: c.num_attention_heads,
+                            n_kv: c.num_key_value_heads,
+                            hd: c.head_dim,
+                            rot_dim: rot,
+                            rope_theta: c.rope_theta,
+                        },
+                    ),
                 }
             } else {
                 match &layer.mixer {

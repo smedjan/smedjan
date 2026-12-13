@@ -649,7 +649,10 @@ impl Tensor {
             if compute::simdgroup_matmul_enabled() {
                 // Fast path. CUDA: cuBLAS TF32 tensor-core SGEMM on the f32 buffers directly (no
                 // fp16 cast). Metal: hardware simdgroup MMA on fp16 inputs.
-                #[cfg(feature = "cuda")]
+                // Exactly one backend is compiled (see the compile_error arms in lib.rs); the
+                // gates are mutually exclusive so a mis-set feature pair can never double-dispatch
+                // into the same out_buf.
+                #[cfg(all(feature = "cuda", not(feature = "metal")))]
                 compute::gpu_matmul_simdgroup(
                     &self.ctx,
                     &self.buffer,
@@ -1637,63 +1640,22 @@ impl Tensor {
         out
     }
 
-    /// Fused RMSNorm + Matmul: computes rms_norm(self, weight, eps) @ b in 2 dispatches
-    /// instead of 3 (norm + matmul). Eliminates the intermediate normalized buffer.
+    /// Fused RMSNorm + Matmul: `rms_norm(self, weight, eps) @ b` in 2 dispatches instead of 3.
     /// self: `[M, K]`, weight: `[K]`, b: `[K, N]` → output: `[M, N]`
+    ///
+    /// Composed from the two real kernels. The previous version dispatched a `fused_norm_matmul`
+    /// MSL pipeline that does not exist (and recorded a Matmul whose backward ignored the norm
+    /// Jacobian), so it would have panicked on the first call and trained wrong if it had not.
     pub fn fused_norm_matmul(&self, weight: &Tensor, b: &Tensor, eps: f32) -> Tensor {
-        assert_eq!(self.shape.len(), 2);
-        let m = self.shape[0];
-        let k = self.shape[1];
-        let n = b.shape[1];
-        assert_eq!(b.shape[0], k);
-        assert_eq!(weight.shape[0], k);
-
-        let out_buf = self.ctx.alloc_buffer(m * n * 4);
-        compute::gpu_fused_norm_matmul(
-            &self.ctx,
-            &self.buffer,
-            &weight.buffer,
-            &b.buffer,
-            &out_buf,
-            compute::NormMatmulDims {
-                m: m as u32,
-                n: n as u32,
-                k: k as u32,
-                eps,
-            },
+        assert_eq!(self.shape.len(), 2, "fused_norm_matmul requires 2D tensors");
+        assert_eq!(b.shape.len(), 2, "fused_norm_matmul requires 2D tensors");
+        assert_eq!(b.shape[0], self.shape[1], "fused_norm_matmul K mismatch");
+        assert_eq!(
+            weight.shape,
+            vec![self.shape[1]],
+            "norm weight shape mismatch"
         );
-
-        let out_id = autograd::next_id();
-        let out = Tensor {
-            id: out_id,
-            buffer: out_buf,
-            shape: vec![m, n],
-            requires_grad: self.requires_grad || b.requires_grad,
-            ctx: Arc::clone(&self.ctx),
-        };
-
-        // For backward: we need the original input (for norm backward) and b (for matmul backward).
-        // Record as a standard Matmul op — the norm is absorbed into the computation.
-        // The backward will compute gradients as if the normalized input was the matmul input.
-        // This is an approximation — the true backward needs the norm Jacobian — but for
-        // inference and forward-only mode, it's exact. For training backward, use the
-        // separate norm + matmul path (which we keep as the default).
-        if self.requires_grad || b.requires_grad || autograd::is_recording() {
-            // Record norm + matmul as two ops for correct backward
-            // The fused kernel only saves forward compute — backward still needs both ops
-            // For now, record as a Matmul with the original input (backward will be approximate)
-            autograd::record(TapeEntry {
-                op: Op::Matmul,
-                inputs: vec![self.id, b.id],
-                output: out_id,
-                input_buffers: vec![self.buffer.clone(), b.buffer.clone()],
-                output_buffer: out.buffer.clone(),
-                shapes: vec![self.shape.clone(), b.shape.clone(), out.shape.clone()],
-                cached: None,
-            });
-        }
-
-        out
+        self.rms_norm(weight, eps).matmul(b)
     }
 
     /// ReLU activation: output = max(input, 0). Tape-tracked for gradient flow.

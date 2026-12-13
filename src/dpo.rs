@@ -174,6 +174,11 @@ impl DpoDataset {
         self.num_pairs
     }
 
+    /// No preference pairs in the dataset (`len() == 0`).
+    pub fn is_empty(&self) -> bool {
+        self.num_pairs == 0
+    }
+
     /// Validate that every pair can be used by the DPO training loop without
     /// truncating all response tokens or indexing beyond the model vocabulary.
     pub fn validate_for_training(
@@ -603,6 +608,17 @@ pub fn dpo_train(ctx: &Arc<MetalContext>, config: &DpoConfig) -> std::io::Result
         ref_step,
         ref_model.config.param_count() as f32 / 1e6
     );
+    // DPO's beta anchoring is only meaningful when the reference IS the policy's init (the SFT
+    // model). A different reference checkpoint is a different distribution, and the run would
+    // silently optimise against the wrong anchor — say so loudly, the config decides.
+    if ref_step != pretrain_step || config.ref_checkpoint_path != config.checkpoint_path {
+        eprintln!(
+            "WARN: reference checkpoint '{}' (step {}) differs from the policy checkpoint '{}' \
+             (step {}). DPO expects the reference to be the policy's own SFT init; a different \
+             anchor changes the objective (it is valid only if you mean it).",
+            config.ref_checkpoint_path, ref_step, config.checkpoint_path, pretrain_step
+        );
+    }
 
     // Verify models have the same architecture
     if policy_model.config.vocab_size != ref_model.config.vocab_size {
@@ -835,11 +851,28 @@ pub fn dpo_train(ctx: &Arc<MetalContext>, config: &DpoConfig) -> std::io::Result
         autograd::backward(ctx, rejected_loss_id);
         ctx.flush_batch();
 
-        // --- Average gradients from chosen + rejected backward passes ---
-        autograd::scale_grads(ctx, 0.5);
-
+        // --- Sum the chosen + rejected gradients ---
+        // The pair loss `-log sigmoid(beta * (logp_chosen - logp_rejected))` has ONE gradient:
+        // the sum of the two branch gradients. The old `scale_grads(0.5)` averaged them, so the
+        // applied step was lr/2 while the logged loss was the unscaled pair loss.
         // --- Gradient clipping + optimizer step ---
         clip_gradients_dpo(ctx, &policy_model, config.max_grad_norm);
+
+        // Divergence check BEFORE the step: a non-finite loss must not be written into the
+        // weights. It used to run only on logging steps and after `optimizer.step`.
+        if loss_val.is_nan() || loss_val.is_infinite() {
+            eprintln!(
+                "FATAL: DPO loss is {} at step {}. Training diverged.",
+                loss_val, step
+            );
+            eprintln!("Try: lower --lr or --beta.");
+            autograd::zero_grads_recycle();
+            autograd::clear_tape();
+            autograd::clear_recompute_registry();
+            return Err(Error::other(format!(
+                "DPO loss became non-finite at step {step}: {loss_val}"
+            )));
+        }
 
         ctx.begin_batch();
         if lr > 1e-10 {
@@ -856,17 +889,6 @@ pub fn dpo_train(ctx: &Arc<MetalContext>, config: &DpoConfig) -> std::io::Result
 
         // --- Logging ---
         if step % config.log_interval == 0 {
-            if loss_val.is_nan() || loss_val.is_infinite() {
-                eprintln!(
-                    "FATAL: DPO loss is {} at step {}. Training diverged.",
-                    loss_val, step
-                );
-                eprintln!("Try: lower --lr or --beta.");
-                return Err(Error::other(format!(
-                    "DPO loss became non-finite at step {step}: {loss_val}"
-                )));
-            }
-
             let step_time = step_start.elapsed().as_secs_f32();
             let elapsed = start_time.elapsed().as_secs();
 

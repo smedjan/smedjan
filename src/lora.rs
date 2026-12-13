@@ -201,7 +201,6 @@ impl Qwen35LoraModel {
                                 rot_dim: rot,
                                 rope_theta: c.rope_theta,
                             },
-                            None, // no KV-cache for LoRA training forward
                         ),
                     }
                 } else {

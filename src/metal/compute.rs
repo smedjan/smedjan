@@ -643,14 +643,6 @@ pub struct FfnWeights<'a> {
     pub w2: &'a GpuBuffer,
     pub w3: &'a GpuBuffer,
 }
-/// Fused norm+matmul dims.
-#[derive(Clone, Copy)]
-pub struct NormMatmulDims {
-    pub m: u32,
-    pub n: u32,
-    pub k: u32,
-    pub eps: f32,
-}
 /// Flash-attention backward buffers.
 #[derive(Clone, Copy)]
 pub struct FlashBwdBufs<'a> {
@@ -2989,9 +2981,12 @@ pub fn gpu_mega_ffn(
         d_ff,
         eps,
     } = d;
+    // The kernel's threadgroup arrays are fixed: norm_x_shared[1024] + hidden_shared[4096]
+    // (20 KB). The assert used to allow d_model up to 2048, so a 1025..2048 model would write
+    // past norm_x_shared into hidden_shared and return silently corrupted FFN output.
     assert!(
-        d_model <= 2048,
-        "mega_ffn requires d_model <= 2048 (got {})",
+        d_model <= 1024,
+        "mega_ffn requires d_model <= 1024 (threadgroup norm_x_shared[1024]; got {})",
         d_model
     );
     assert!(
@@ -3132,66 +3127,6 @@ pub fn gpu_transpose_rope_backward(
     // the rest stale — silently corrupting Q/K gradients (worst at short sequences).
     dispatch_sync!(ctx, "transpose_rope_backward", grid, tg,
         0 => grad_out, 1 => grad_in, 2 => &params_buf
-    );
-}
-
-/// Pre-compute inv_rms per row: inv_rms`[i]` = 1/sqrt(mean(A`[i]`^2) + eps)
-pub fn gpu_compute_inv_rms(
-    ctx: &Arc<MetalContext>,
-    input: &GpuBuffer,
-    inv_rms: &GpuBuffer,
-    rows: u32,
-    cols: u32,
-    eps: f32,
-) {
-    #[repr(C)]
-    struct Params {
-        rows: u32,
-        cols: u32,
-        eps: f32,
-    }
-    let params = Params { rows, cols, eps };
-    let params_buf = params_buffer(ctx, &params);
-    let tpg = next_power_of_2_clamped(cols as u64);
-    let grid = MetalContext::size(rows as u64, 1, 1);
-    let tg = MetalContext::size(tpg, 1, 1);
-    dispatch_sync!(ctx, "compute_inv_rms", grid, tg, 0 => input, 1 => inv_rms, 2 => &params_buf);
-}
-
-/// Fused RMSNorm + Matmul: C = rms_norm(A, weight, eps) @ B in 2 dispatches.
-/// Eliminates the intermediate [M, K] normalized buffer.
-pub fn gpu_fused_norm_matmul(
-    ctx: &Arc<MetalContext>,
-    a: &GpuBuffer,
-    norm_weight: &GpuBuffer,
-    b: &GpuBuffer,
-    c: &GpuBuffer,
-    d: NormMatmulDims,
-) {
-    let NormMatmulDims { m, n, k, eps } = d;
-    // Phase 1: compute inv_rms per row
-    let inv_rms = ctx.alloc_buffer(m as usize * 4);
-    gpu_compute_inv_rms(ctx, a, &inv_rms, m, k, eps);
-
-    // Phase 2: fused norm+matmul
-    #[repr(C)]
-    struct Params {
-        m: u32,
-        n: u32,
-        k: u32,
-        eps: f32,
-    }
-    let params = Params { m, n, k, eps };
-    let params_buf = params_buffer(ctx, &params);
-
-    let tile = 32u64;
-    let groups_x = (n as u64).div_ceil(tile);
-    let groups_y = (m as u64).div_ceil(tile);
-    let grid = MetalContext::size(groups_x, groups_y, 1);
-    let tg = MetalContext::size(64, 1, 1);
-
-    dispatch_sync!(ctx, "fused_norm_matmul", grid, tg,
-        0 => a, 1 => norm_weight, 2 => b, 3 => c, 4 => &inv_rms, 5 => &params_buf
     );
 }
 

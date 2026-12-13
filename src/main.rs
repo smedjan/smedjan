@@ -1,54 +1,9 @@
-// When CUDA is active and Metal is not, the CUDA backend's full API surface
-// includes functions that mirror Metal but aren't yet called from the shared
-// training/inference paths (e.g. `gpu_moe_gather`, `gpu_lion_update`). These
-// are genuine implementations that complete the backend parity surface —
-// they exist so the shared code CAN call them when those features are wired.
-// Suppressing dead-code for cross-backend parity is not the same as hiding
-// bugs: both backends expose the same function names through `gpu::compute::*`,
-// and only one backend compiles per build.
-#![cfg_attr(all(feature = "cuda", not(feature = "metal")), allow(dead_code))]
-
-#[cfg(feature = "metal")]
-pub mod api;
-mod attention;
-mod autograd;
-mod checkpoint;
-#[cfg(feature = "cuda")]
-mod cuda;
-mod data;
-mod datapipe;
-mod distill;
-mod dpo;
-mod eval;
-mod gated_deltanet;
-mod generate;
-mod gpu;
-mod kv_cache;
-mod linear_attention;
-mod lora;
-mod loss;
-#[cfg(feature = "metal")]
-mod metal;
-mod mla;
-mod model;
-mod optim;
-pub mod quantize;
-mod rwkv;
-mod safetensors;
-mod self_distill;
-mod sft;
-mod spec_decode;
-mod ssm;
-mod tensor;
-mod tokenizer;
-mod train;
-
-#[cfg(test)]
-mod audit_tests;
-#[cfg(test)]
-mod tests;
+//! `smedjan` — the command-line front end: every subcommand maps to one library entry point
+//! in the `smedjan` crate (train, sft, dpo, generate, quantize, eval, tokenizer, prepare, ...).
 
 use clap::{Parser, Subcommand};
+// The engine modules live in the `smedjan` library; the binary is a thin front end over them.
+use smedjan::*;
 use std::fmt::Display;
 
 #[derive(Parser)]
@@ -75,68 +30,10 @@ fn result_or_exit<T, E: Display>(result: Result<T, E>, context: impl Display) ->
     }
 }
 
-/// Truncate `s` to at most `max_bytes` bytes without splitting a UTF-8 character.
-/// For human-readable previews of untrusted text in error/log messages: a plain
-/// `&s[..max_bytes]` panics when the cut lands inside a multibyte char.
-pub(crate) fn truncate_on_char_boundary(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
 fn option_or_exit<T>(option: Option<T>, message: impl Display) -> T {
     match option {
         Some(value) => value,
         None => exit_with_message(message),
-    }
-}
-
-fn parse_longctx_lengths(value: &str) -> Result<Vec<usize>, String> {
-    let mut out = Vec::new();
-    for raw in value.split(',') {
-        let part = raw.trim();
-        if part.is_empty() {
-            return Err("--longctx-lengths entries must not be empty".to_string());
-        }
-        let len = part
-            .parse::<usize>()
-            .map_err(|_| format!("invalid --longctx-lengths entry '{part}'"))?;
-        if len == 0 {
-            return Err("--longctx-lengths entries must be greater than 0".to_string());
-        }
-        out.push(len);
-    }
-    if out.is_empty() {
-        Err("--longctx-lengths must include at least one length".to_string())
-    } else {
-        Ok(out)
-    }
-}
-
-fn parse_longctx_depths(value: &str) -> Result<Vec<f32>, String> {
-    let mut out = Vec::new();
-    for raw in value.split(',') {
-        let part = raw.trim();
-        if part.is_empty() {
-            return Err("--longctx-depths entries must not be empty".to_string());
-        }
-        let depth = part
-            .parse::<f32>()
-            .map_err(|_| format!("invalid --longctx-depths entry '{part}'"))?;
-        if !depth.is_finite() || !(0.0..=1.0).contains(&depth) {
-            return Err("--longctx-depths entries must be finite and in [0, 1]".to_string());
-        }
-        out.push(depth);
-    }
-    if out.is_empty() {
-        Err("--longctx-depths must include at least one depth".to_string())
-    } else {
-        Ok(out)
     }
 }
 
@@ -788,20 +685,20 @@ enum Commands {
 
 fn main() {
     let cli = Cli::parse();
-    let ctx = crate::gpu::MetalContext::new();
+    let ctx = smedjan::gpu::MetalContext::new();
 
     eprintln!("Smedjan v{}", env!("CARGO_PKG_VERSION"));
     eprintln!("Metal device: {}", ctx.device_name());
 
     // Hardware matrix units (simdgroup MMA): bit-identical, ~+27% inference / +31% training. On by
     // default for every command; `bench` and `train` force it from their own flags below.
-    crate::gpu::compute::set_simdgroup_matmul(true);
+    smedjan::gpu::compute::set_simdgroup_matmul(true);
 
     // Opt-in bf16 tensor-core GEMM on CUDA (fast path): ~2× TF32 GEMM throughput on Ada, fp32
     // accumulate. Gated by env so it can be A/B'd against TF32 without a rebuild.
     #[cfg(feature = "cuda")]
     if std::env::var("SMEDJAN_BF16_GEMM").is_ok() {
-        crate::gpu::compute::set_bf16_gemm(true);
+        smedjan::gpu::compute::set_bf16_gemm(true);
         eprintln!("Matmul: bf16 tensor-core GEMM enabled (SMEDJAN_BF16_GEMM)");
     }
 
@@ -1501,11 +1398,11 @@ fn main() {
             let longctx_config = if longctx {
                 Some((
                     result_or_exit(
-                        parse_longctx_lengths(&longctx_lengths),
+                        smedjan::eval::parse_longctx_lengths(&longctx_lengths),
                         "Invalid long-context lengths",
                     ),
                     result_or_exit(
-                        parse_longctx_depths(&longctx_depths),
+                        smedjan::eval::parse_longctx_depths(&longctx_depths),
                         "Invalid long-context depths",
                     ),
                 ))
@@ -1741,7 +1638,7 @@ fn main() {
 
                 // Accumulate: base += other
                 for (bp, op) in base_params.iter().zip(other_params.iter()) {
-                    crate::gpu::compute::gpu_add_inplace(
+                    smedjan::gpu::compute::gpu_add_inplace(
                         &ctx,
                         &bp.buffer,
                         &op.buffer,
@@ -1752,7 +1649,7 @@ fn main() {
 
             // Divide by N to get mean
             for bp in &base_params {
-                crate::gpu::compute::gpu_scale(&ctx, &bp.buffer, bp.numel() as u32, 1.0 / n);
+                smedjan::gpu::compute::gpu_scale(&ctx, &bp.buffer, bp.numel() as u32, 1.0 / n);
             }
 
             // Save merged checkpoint
@@ -1946,7 +1843,7 @@ fn main() {
                 }
             );
             eprintln!("Warmup: {}, Timed iters: {}", warmup, iters);
-            crate::gpu::compute::set_simdgroup_matmul(simdgroup_matmul);
+            smedjan::gpu::compute::set_simdgroup_matmul(simdgroup_matmul);
             eprintln!(
                 "Matmul path: {}",
                 if simdgroup_matmul {
@@ -2166,7 +2063,7 @@ fn main() {
             // --- Allocation profile ---
             eprintln!();
             eprintln!("--- Allocation Profile (1 forward+backward step) ---");
-            crate::gpu::MetalContext::enable_alloc_log(true);
+            smedjan::gpu::MetalContext::enable_alloc_log(true);
             {
                 autograd::clear_tape();
                 ctx.begin_batch();
@@ -2176,8 +2073,8 @@ fn main() {
                 ctx.flush_batch();
                 autograd::clear_tape();
             }
-            crate::gpu::MetalContext::dump_alloc_log("1 train step");
-            crate::gpu::MetalContext::enable_alloc_log(false);
+            smedjan::gpu::MetalContext::dump_alloc_log("1 train step");
+            smedjan::gpu::MetalContext::enable_alloc_log(false);
 
             // --- 7. Memory & Pool ---
             eprintln!();
@@ -2196,7 +2093,7 @@ fn main() {
                 "  Estimated inference RAM: {:.0} MB",
                 config.inference_memory_bytes() as f64 / 1e6
             );
-            let (pool_hits, pool_misses) = crate::gpu::MetalContext::pool_stats();
+            let (pool_hits, pool_misses) = smedjan::gpu::MetalContext::pool_stats();
             let pool_total = pool_hits + pool_misses;
             eprintln!(
                 "  Buffer pool: {}/{} hits ({:.0}% reuse), {} new allocs",

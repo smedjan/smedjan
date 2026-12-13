@@ -18,7 +18,7 @@
   <a href="LICENSE">MIT</a>
 </p>
 
-*Smedjan* is Swedish for "the smithy" — the forge where you make your own tools. The whole stack is here: every line of code, every GPU kernel, every byte of the model. ~45K lines of Rust that train, fine-tune, align, quantize, and serve decoder-only transformer language models from scratch on your own hardware.
+*Smedjan* is Swedish for "the smithy" — the forge where you make your own tools. The whole stack is here: every line of code, every GPU kernel, every byte of the model. ~52K lines of Rust that train, fine-tune, align, quantize, and serve decoder-only transformer language models from scratch on your own hardware.
 
 ## Why
 
@@ -160,11 +160,11 @@ Measured with `smedjan bench` on an Apple M1 Mac mini (16 GB) — batch 4, seque
 | `small` (7.2M · d256/6L) | 22,900 tok/s | 173 tok/s | 4,400 tok/s |
 | `medium` (45M · d512/12L) | 5,090 tok/s | 65 tok/s | 1,150 tok/s |
 
-The hardware simdgroup-MMA matmul path is on by default (bit-identical to the scalar kernels) and runs ~1.3–1.4× faster — on `medium`, inference 3,600 → 5,090 tok/s and training 785 → 1,150 tok/s. Measure the scalar fallback with `smedjan bench --no-simdgroup-matmul`. Other Metal-pass wins: batched matmul shaders, FP16 mixed precision with float accumulators, a merged forward+backward command batch, and single-instruction RoPE sincos. Reproduce on your own hardware with `smedjan bench --size <preset>`.
+The hardware simdgroup-MMA matmul path is on by default (bit-identical to the fp16 scalar kernel, verified element-wise) and runs ~1.3–1.4× faster — on `medium`, inference 3,600 → 5,090 tok/s and training 785 → 1,150 tok/s. `smedjan bench --no-simdgroup-matmul` measures the full-fp32 fallback (`matmul_tiled_fp32`, ~2× the shared-memory traffic of the fp16 tiling). Other Metal-pass wins: batched matmul shaders, FP16 mixed precision with float accumulators, a merged forward+backward command batch, and single-instruction RoPE sincos. Reproduce on your own hardware with `smedjan bench --size <preset>`.
 
 ### NVIDIA (CUDA)
 
-On an RTX 4090 the matmul path runs on cuBLAS TF32 tensor cores. Forward inference reaches ~70,000 tok/s on a 214M model — about 4× the initial portable kernels — and a multi-block gradient-norm reduction roughly halved per-step GPU time, lifting checkpointed training throughput ~1.6× (`medium`, batch 16, seq 256). The full 269-test suite passes on **both** Metal and CUDA, and checkpoints are portable between them. Build with `--no-default-features --features cuda`.
+On an RTX 4090 the matmul path runs on cuBLAS TF32 tensor cores. Forward inference reaches ~70,000 tok/s on a 214M model — about 4× the initial portable kernels — and a multi-block gradient-norm reduction roughly halved per-step GPU time, lifting checkpointed training throughput ~1.6× (`medium`, batch 16, seq 256). The 293-test suite passes on Metal; the CUDA backend shares the same kernels and tests (verify on an NVIDIA box), and checkpoints are portable between them. Build with `--no-default-features --features cuda`.
 
 ## Module map
 
@@ -198,7 +198,7 @@ src/
   cuda/          NVIDIA CUDA backend (cudarc)
 ```
 
-~45K lines of Rust, 260+ tests.
+~52K lines of Rust, 290+ tests.
 
 ## Testing
 

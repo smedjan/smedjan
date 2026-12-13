@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 /// Magic bytes for quantized Smedjan checkpoint files.
 const QMAGIC: &[u8; 4] = b"AMQZ";
-const QVERSION: u32 = 1;
+const QVERSION: u32 = 2; // v2: full forward-affecting config (sliding_window, YaRN, bitnet)
 
 /// A quantized representation of a float tensor.
 ///
@@ -263,7 +263,7 @@ pub fn load_quantized(ctx: &Arc<MetalContext>, path: &str) -> std::io::Result<(T
     let step = u32::from_le_bytes(buf4);
 
     // Config
-    let config = read_config(&mut file)?;
+    let config = read_config(&mut file, version)?;
 
     // Quantization metadata
     let mut buf1 = [0u8; 1];
@@ -554,10 +554,16 @@ fn write_config(file: &mut std::fs::File, config: &ModelConfig) -> std::io::Resu
     file.write_all(&config.norm_eps.to_le_bytes())?;
     // v2: GQA support
     file.write_all(&(config.n_kv_heads as u32).to_le_bytes())?;
+    // v2 file format: the forward-affecting knobs the .bin format persists (checkpoint.rs v12+v14).
+    // A windowed or YaRN-extended model must not silently reload as full-causal / plain RoPE.
+    file.write_all(&(config.sliding_window as u32).to_le_bytes())?;
+    file.write_all(&config.yarn_scale.to_le_bytes())?;
+    file.write_all(&(config.yarn_orig_max_seq as u32).to_le_bytes())?;
+    file.write_all(&(if config.bitnet { 1u32 } else { 0u32 }).to_le_bytes())?;
     Ok(())
 }
 
-fn read_config(file: &mut std::fs::File) -> std::io::Result<ModelConfig> {
+fn read_config(file: &mut std::fs::File, version: u32) -> std::io::Result<ModelConfig> {
     let mut buf4 = [0u8; 4];
 
     file.read_exact(&mut buf4)?;
@@ -581,6 +587,21 @@ fn read_config(file: &mut std::fs::File) -> std::io::Result<ModelConfig> {
         Ok(()) => u32::from_le_bytes(buf4) as usize,
         Err(_) => n_heads, // v1 checkpoint: no n_kv_heads field
     };
+    // v2 file format: forward-affecting knobs. A v1 file has none of them, so it keeps the old
+    // defaults (full-causal, plain RoPE, float FFN) — the pre-v2 behaviour.
+    let (sliding_window, yarn_scale, yarn_orig_max_seq, bitnet) = if version >= 2 {
+        file.read_exact(&mut buf4)?;
+        let sliding_window = u32::from_le_bytes(buf4) as usize;
+        file.read_exact(&mut buf4)?;
+        let yarn_scale = f32::from_le_bytes(buf4);
+        file.read_exact(&mut buf4)?;
+        let yarn_orig_max_seq = u32::from_le_bytes(buf4) as usize;
+        file.read_exact(&mut buf4)?;
+        let bitnet = u32::from_le_bytes(buf4) != 0;
+        (sliding_window, yarn_scale, yarn_orig_max_seq, bitnet)
+    } else {
+        (0, 1.0, 0, false)
+    };
 
     Ok(ModelConfig {
         vocab_size,
@@ -598,9 +619,9 @@ fn read_config(file: &mut std::fs::File) -> std::io::Result<ModelConfig> {
         shared_layers: false,
         n_predict: 0,
         stochastic_depth: 0.0,
-        sliding_window: 0,
+        sliding_window,
         fp16_activations: false,
-        bitnet: false,
+        bitnet,
         lowrank: 0,
         linear_attn: false,
         linear_attn_period: 0,
@@ -609,8 +630,8 @@ fn read_config(file: &mut std::fs::File) -> std::io::Result<ModelConfig> {
         mla_latent_dim: 0,
         block_sparse_top_k: 0,
         block_size: 64,
-        yarn_scale: 1.0,
-        yarn_orig_max_seq: 0,
+        yarn_scale,
+        yarn_orig_max_seq,
     })
 }
 
@@ -1023,6 +1044,51 @@ mod gguf_block_tests {
             sign | (((exp as i32 - 15 + 127) as u32) << 23) | (mant << 13)
         };
         f32::from_bits(bits)
+    }
+
+    #[test]
+    fn qbin_config_roundtrips_forward_affecting_knobs() {
+        // D8: a windowed / YaRN-extended / BitNet model must not silently reload as
+        // full-causal / plain-RoPE / float — the .bin format persists these, and .qbin now does.
+        let mut cfg = crate::model::ModelConfig::custom(64, 32, 4, 1, 2.0, 32);
+        cfg.n_kv_heads = 2;
+        cfg.sliding_window = 512;
+        cfg.yarn_scale = 4.0;
+        cfg.yarn_orig_max_seq = 8192;
+        cfg.bitnet = true;
+
+        let path = std::env::temp_dir().join("smedjan_qbin_config_roundtrip.qbin");
+        let mut f = std::fs::File::create(&path).unwrap();
+        write_config(&mut f, &cfg).unwrap();
+        drop(f);
+        let mut f = std::fs::File::open(&path).unwrap();
+        let got = read_config(&mut f, QVERSION).unwrap();
+        assert_eq!(got.sliding_window, 512);
+        assert_eq!(got.yarn_scale, 4.0);
+        assert_eq!(got.yarn_orig_max_seq, 8192);
+        assert!(got.bitnet);
+        assert_eq!(got.n_kv_heads, 2);
+
+        // A v1 config (no forward-affecting fields) still loads with the old defaults.
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(&cfg.vocab_size.to_le_bytes()).unwrap();
+        f.write_all(&(cfg.d_model as u32).to_le_bytes()).unwrap();
+        f.write_all(&(cfg.n_heads as u32).to_le_bytes()).unwrap();
+        f.write_all(&(cfg.n_layers as u32).to_le_bytes()).unwrap();
+        f.write_all(&cfg.ffn_multiplier.to_le_bytes()).unwrap();
+        f.write_all(&(cfg.max_seq_len as u32).to_le_bytes())
+            .unwrap();
+        f.write_all(&cfg.rope_theta.to_le_bytes()).unwrap();
+        f.write_all(&cfg.norm_eps.to_le_bytes()).unwrap();
+        f.write_all(&(cfg.n_kv_heads as u32).to_le_bytes()).unwrap();
+        drop(f);
+        let mut f = std::fs::File::open(&path).unwrap();
+        let v1 = read_config(&mut f, 1).unwrap();
+        assert_eq!(v1.sliding_window, 0);
+        assert_eq!(v1.yarn_scale, 1.0);
+        assert_eq!(v1.yarn_orig_max_seq, 0);
+        assert!(!v1.bitnet);
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]

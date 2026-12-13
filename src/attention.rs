@@ -225,6 +225,12 @@ pub struct KvCache {
     pub latent: Option<Tensor>,
 }
 
+impl Default for KvCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl KvCache {
     pub fn new() -> Self {
         Self {

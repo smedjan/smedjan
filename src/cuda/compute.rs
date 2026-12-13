@@ -705,14 +705,6 @@ pub struct FfnWeights<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub struct NormMatmulDims {
-    pub m: u32,
-    pub n: u32,
-    pub k: u32,
-    pub eps: f32,
-}
-
-#[derive(Clone, Copy)]
 pub struct FlashBwdBufs<'a> {
     pub q: &'a GpuBuffer,
     pub k: &'a GpuBuffer,
@@ -2085,35 +2077,6 @@ pub fn gpu_transpose_rope_backward(
     gpu_transpose_perm_backward(
         ctx, grad_out, grad_in, d.batch, d.seq, d.n_heads, d.head_dim,
     );
-}
-
-pub fn gpu_compute_inv_rms(
-    ctx: &Arc<MetalContext>,
-    input: &GpuBuffer,
-    inv_rms: &GpuBuffer,
-    rows: u32,
-    cols: u32,
-    eps: f32,
-) {
-    let tpg = next_power_of_2_clamped(cols as u64) as u32;
-    let cfg = launch_cfg(tpg, rows); // one block per row
-    let f = ctx.device.get_func("smedjan", "compute_inv_rms").unwrap();
-    unsafe { f.launch(cfg, (input, inv_rms, rows, cols, eps)) }.unwrap();
-}
-
-pub fn gpu_fused_norm_matmul(
-    ctx: &Arc<MetalContext>,
-    a: &GpuBuffer,
-    norm_weight: &GpuBuffer,
-    b: &GpuBuffer,
-    c: &GpuBuffer,
-    d: NormMatmulDims,
-) {
-    // C = rms_norm(A[m,k], norm_weight) @ B[k,n]. Composed from primitives (CUDA has no fused kernel).
-    let NormMatmulDims { m, n, k, eps } = d;
-    let normed = ctx.alloc_buffer((m * k * 4) as usize);
-    gpu_rms_norm(ctx, a, norm_weight, &normed, m, k, eps);
-    gpu_matmul(ctx, &normed, b, c, m, n, k);
 }
 
 pub fn gpu_axpy(ctx: &Arc<MetalContext>, y: &GpuBuffer, x: &GpuBuffer, size: u32, alpha: f32) {

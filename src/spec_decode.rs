@@ -138,33 +138,31 @@ pub fn spec_decode(
         let verify_input: Vec<u32> = [vec![current_token], draft_tokens.clone()].concat();
         let verify_logits = full_forward_tokens(ctx, model, &verify_input);
 
-        // Check each draft token against the verify logits.
-        let mut accepted = 0;
+        // Check each draft token against the verify logits. `verify_input[i]` predicts the token
+        // after it, so draft `i` (which follows `verify_input[i]`) is verified by row `i` — using
+        // row `i + 1` compared each draft against the prediction for the NEXT draft, accepting
+        // wrong tokens and rejecting correct ones.
         for (i, &dt) in draft_tokens.iter().enumerate() {
             let vt = argmax(
                 &verify_logits
-                    .slice_flat((i + 1) * vocab, vocab, vec![vocab])
+                    .slice_flat(i * vocab, vocab, vec![vocab])
                     .to_vec(),
             );
             total_draft += 1;
             if vt == dt {
                 tokens.push(dt);
-                accepted += 1;
                 total_accepted += 1;
                 current_token = dt;
             } else {
                 // Reject: use the verified token instead, stop drafting.
                 tokens.push(vt);
                 current_token = vt;
-                total_draft += 1; // we consumed a verify slot
                 break;
             }
         }
-
-        // If all K tokens were accepted, the last verified token is the next current_token.
-        if accepted == config.draft_k && !draft_tokens.is_empty() {
-            // current_token was set in the loop
-        }
+        // The bonus token after the last accepted draft is the next `current_token` (it was set by
+        // the loop); the next round re-runs the full prefix — no KV cache, so this is slower than
+        // plain decode, not faster. A cached verify + rollback is BACKLOG's mixer-decode item.
     }
 
     let acceptance_rate = if total_draft > 0 {
@@ -178,7 +176,7 @@ pub fn spec_decode(
 
 /// Draft K tokens using the DeltaNet-only forward (cheap).
 fn draft_k_tokens(
-    ctx: &Arc<MetalContext>,
+    _ctx: &Arc<MetalContext>,
     model: &Qwen35Model,
     start_token: u32,
     k: usize,
@@ -187,9 +185,10 @@ fn draft_k_tokens(
     let mut tokens = Vec::with_capacity(k);
     let mut current = start_token;
     for _ in 0..k {
-        // One DeltaNet-only forward step: [1, 1, d] → logits → argmax → next token.
-        // (In practice, the embedding gather + forward would use the decode kernel.)
-        let logits = deltanet_only_forward(model, &placeholder_embed(ctx, model, &[current]));
+        // One DeltaNet-only forward step: [1, 1, d] → logits → argmax → next token, from the
+        // real embedding table (the hash scaffold it used before emitted non-model tokens).
+        let x = model.embed_tokens(&[current], 1, 1);
+        let logits = deltanet_only_forward(model, &x);
         let next = argmax(
             &logits
                 .slice_flat(
@@ -206,24 +205,12 @@ fn draft_k_tokens(
 }
 
 /// Full hybrid forward over a sequence of token IDs → logits [1, seq, vocab].
-fn full_forward_tokens(ctx: &Arc<MetalContext>, model: &Qwen35Model, tokens: &[u32]) -> Tensor {
-    let x = placeholder_embed(ctx, model, tokens);
+fn full_forward_tokens(_ctx: &Arc<MetalContext>, model: &Qwen35Model, tokens: &[u32]) -> Tensor {
+    // Real embedding (quantized `q_embed` when present, else the f32 table) — the previous
+    // version hashed the token ids into d_model floats, so the speculative path emitted tokens
+    // that were not model output at all.
+    let x = model.embed_tokens(tokens, 1, tokens.len());
     autograd::no_grad(|| model.forward(&x))
-}
-
-/// Placeholder embedding: hash token IDs into d_model-dimensional space.
-/// (Real version would use the quantized embedding via q_embed — this is a scaffold.)
-fn placeholder_embed(ctx: &Arc<MetalContext>, model: &Qwen35Model, tokens: &[u32]) -> Tensor {
-    let d = model.cfg.hidden_size;
-    let seq = tokens.len();
-    let mut data = vec![0.0f32; seq * d];
-    for (t, &tid) in tokens.iter().enumerate() {
-        for j in 0..d {
-            let hash = (tid as usize).wrapping_mul(31).wrapping_add(j);
-            data[t * d + j] = ((hash % 100) as f32 - 50.0) * 0.01;
-        }
-    }
-    Tensor::from_slice(ctx, &data, vec![1, seq, d])
 }
 
 /// Argmax of a flat f32 vector — the greedy decoding token ID.
@@ -231,7 +218,10 @@ fn argmax(logits: &[f32]) -> u32 {
     logits
         .iter()
         .enumerate()
-        .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
+        .max_by(|(_, a), (_, b)| {
+            // total_cmp: a NaN logit must not panic the decoder (partial_cmp().unwrap() did).
+            a.total_cmp(b)
+        })
         .map(|(i, _)| i as u32)
         .unwrap_or(0)
 }

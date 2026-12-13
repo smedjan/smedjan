@@ -9,12 +9,12 @@
 //! for `Buf` so `.clone()` stays a cheap share. Glob re-export so every backend symbol the shared
 //! code uses (contexts, buffer types, pool guards, helpers, the `compute` module) is available here.
 
-#[cfg(feature = "metal")]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 pub use crate::metal::*;
-#[cfg(feature = "metal")]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 pub type GpuContext = crate::metal::MetalContext;
 
-#[cfg(all(feature = "cuda", not(feature = "metal")))]
+#[cfg(all(feature = "cuda", not(feature = "metal"), target_os = "linux"))]
 pub use crate::cuda::*;
-#[cfg(all(feature = "cuda", not(feature = "metal")))]
+#[cfg(all(feature = "cuda", not(feature = "metal"), target_os = "linux"))]
 pub type GpuContext = crate::cuda::MetalContext;

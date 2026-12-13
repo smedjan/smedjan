@@ -12,6 +12,10 @@ categories = ["science", "command-line-utilities"]
 # Dev/CI-only files are kept in the git repo but excluded from the published crate.
 exclude = ["/data", "/scripts", "/checkpoints", "/logs", "*.bin", "*.log", "corpus.txt", "tok.bin", "dataset.bin"]
 
+[lib]
+name = "smedjan"
+path = "src/lib.rs"
+
 [features]
 default = ["metal"]
 metal = ["objc2", "objc2-foundation", "objc2-metal"]
@@ -19,7 +23,8 @@ cuda = ["cudarc"]
 # Buffer-pool sanitizer (debug/CI only; zero overhead when off). Poisons recycled buffers
 # at flush time and can quarantine intra-batch reissue — surfaces use-after-recycle / under-
 # dispatch hazards as NaN/divergence instead of silent corruption in a real run.
-bufsan = []
+# It instruments the Metal pool only, so it requires the metal backend.
+bufsan = ["metal"]
 
 [dependencies]
 rand = "0.8"
